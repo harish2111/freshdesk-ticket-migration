@@ -4,6 +4,7 @@ import fs from "fs";
 import path from "path";
 import { parse } from "csv-parse/sync";
 import FormData from "form-data";
+import pLimit from "p-limit";
 
 dotenv.config();
 
@@ -22,7 +23,14 @@ const sourceAPI = axios.create({
   },
 });
 
-const destAPI = axios.create({
+const destApi = axios.create({
+  baseURL: process.env.destinationDomain2,
+  headers: {
+    Authorization: `Basic ${destToken}`,
+  },
+});
+
+const destChannelApi = axios.create({
   baseURL: process.env.destinationDomain,
   headers: {
     Authorization: `Basic ${destToken}`,
@@ -58,18 +66,47 @@ function loadMapping(csvFile: string): Record<string, string> {
   return map;
 }
 
-function loadJsonArray(filePath: string): any[] {
-  if (!fs.existsSync(filePath)) return [];
-  try {
-    const content = fs.readFileSync(filePath, "utf8");
-    return JSON.parse(content);
-  } catch {
-    return [];
+function loadChunkedJson(folder: string, baseName: string) {
+  const dir = path.join("results", folder);
+  if (!fs.existsSync(dir)) return [];
+
+  const allFiles = fs
+    .readdirSync(dir)
+    .filter((f) => f.startsWith(baseName) && f.endsWith(".json"));
+
+  let result: any[] = [];
+
+  for (const file of allFiles) {
+    const fullPath = path.join(dir, file);
+    const content = fs.readFileSync(fullPath, "utf8");
+    try {
+      const parsed = JSON.parse(content);
+      if (Array.isArray(parsed)) result = result.concat(parsed);
+    } catch {}
   }
+
+  return result;
 }
 
-function saveJsonArray(filePath: string, arr: any[]) {
-  fs.writeFileSync(filePath, JSON.stringify(arr, null, 2));
+function saveJsonArray(folder: string, baseName: string, arr: any[]) {
+  const dir = path.join("results", folder);
+
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+
+  // Delete OLD files for this baseName (clean previous runs)
+  const oldFiles = fs.readdirSync(dir).filter((f) => f.startsWith(baseName));
+  for (const file of oldFiles) {
+    fs.unlinkSync(path.join(dir, file));
+  }
+
+  const CHUNK_SIZE = 100;
+  const totalChunks = Math.ceil(arr.length / CHUNK_SIZE);
+
+  for (let i = 0; i < totalChunks; i++) {
+    const chunk = arr.slice(i * CHUNK_SIZE, (i + 1) * CHUNK_SIZE);
+    const file = path.join(dir, `${baseName}_${i + 1}.json`);
+    fs.writeFileSync(file, JSON.stringify(chunk, null, 2));
+  }
 }
 
 function wait(ms: number) {
@@ -84,7 +121,7 @@ async function safePost(
   let attempts = 0;
   while (attempts < maxRetries) {
     try {
-      return await destAPI.post(url, payload);
+      return await destChannelApi.post(url, payload);
     } catch (err: any) {
       const status = err?.response?.status;
 
@@ -115,16 +152,117 @@ function getMappedGroup(oldId: number | string | null): string | null {
   return groupMapping[String(oldId)] ?? null;
 }
 
-function getMappedRequester(oldId: number | string | null): string | null {
-  if (!oldId) return null;
-  return requesterMapping[String(oldId)]?.trim() || process.env.fixedContactId!;
+async function getMappedRequester(oldId: number | string | null) {
+  try {
+    if (!oldId) return null;
+    const requesterId = requesterMapping[String(oldId)]?.trim();
+    if (requesterId) {
+      return requesterId;
+    }
+    const sourceRequester = (await sourceAPI.get(`/contacts/${oldId}`)).data;
+    let searchResponse;
+    let searchUrl = "/contacts";
+    if (sourceRequester.email) {
+      searchUrl = `/contacts?email=${encodeURIComponent(
+        sourceRequester.email
+      )}`;
+    } else if (sourceRequester.phone) {
+      searchUrl = `/contacts?phone=${encodeURIComponent(
+        sourceRequester.phone
+      )}`;
+    } else if (sourceRequester.mobile) {
+      searchUrl = `/contacts?mobile=${encodeURIComponent(
+        sourceRequester.mobile
+      )}`;
+    } else {
+      searchUrl = `/contacts?unique_external_id=${sourceRequester.facebook_id}`;
+    }
+    searchResponse = await destApi.get(searchUrl);
+    if (searchResponse.data.length > 0) {
+      return searchResponse.data[0].id;
+    } else {
+      if (sourceRequester.facebook_id) {
+        sourceRequester["unique_external_id"] = sourceRequester.facebook_id;
+        delete sourceRequester.facebook_id;
+      }
+
+      if (
+        !sourceRequester.email &&
+        !sourceRequester.phone &&
+        !sourceRequester.mobile &&
+        !sourceRequester.facebook_id
+      ) {
+        sourceRequester["email"] = "unknown@gmail.com";
+      }
+      // Remove fields you do NOT want
+      const removeKeys = new Set([
+        "id",
+        "created_at",
+        "updated_at",
+        "custom_fields",
+        "preferred_source",
+        "twitter_profile_status",
+        "active",
+        "avatar",
+      ]);
+      const filteredObject: Record<string, any> = {};
+
+      for (const key in sourceRequester) {
+        if (!Object.prototype.hasOwnProperty.call(sourceRequester, key))
+          continue;
+
+        const value = sourceRequester[key];
+
+        if (removeKeys.has(key)) continue;
+
+        if (
+          value === null ||
+          value === undefined ||
+          value === "" ||
+          Array.isArray(value)
+        ) {
+          continue;
+        }
+
+        filteredObject[key] = value;
+      }
+
+      const createResponse = await destApi.post(`/contacts`, filteredObject);
+      const newContactId = createResponse.data.id;
+      // appendMappingToCsv(
+      //   "responder_mapping.csv",
+      //   userId,
+      //   newContactId,
+      //   requesterMapping
+      // );
+      return newContactId;
+    }
+  } catch (error) {
+    console.log(error.response.data);
+    return null;
+  }
 }
 
-function getMappedResponder(oldId: number | string | null): string | null {
+async function getMappedResponder(oldId: number | string | null) {
   if (!oldId) return null;
-  return (
-    responderMapping[String(oldId)]?.trim() || process.env.fixedResponderId!
-  );
+  try {
+    const responderId = responderMapping[String(oldId)]?.trim();
+    if (responderId) {
+      return responderId;
+    }
+    const sourceResponder = (await sourceAPI.get(`/agents/${oldId}`)).data;
+    const destResponder = await destApi.get(
+      `$/agents?email=${sourceResponder.contact.email}`
+    );
+
+    if (destResponder.data.length === 0) {
+      return process.env.fixedResponderId;
+    }
+    return destResponder.data[0].id;
+  } catch (error) {
+    console.log("No agent found falling to default data");
+    return process.env.fixedResponderId;
+  }
 }
 
 async function fetchLiveTicket(ticketId: number) {
@@ -144,39 +282,14 @@ function ensureDir(dir: string) {
     fs.mkdirSync(dir, { recursive: true });
   }
 }
-async function processTicketAttachment(
+
+async function processAttachment(
   ticketId: number,
   url: string,
-  filename: string
+  filename: string,
+  folderName: string
 ) {
-  const folder = path.join("attachments", String(ticketId));
-  ensureDir(folder);
-
-  const filePath = path.join(folder, filename);
-
-  try {
-    const res = await axios.get(url, { responseType: "arraybuffer" });
-    fs.writeFileSync(filePath, res.data);
-
-    const fileData = fs.readFileSync(filePath);
-    const base64 = fileData.toString("base64");
-
-    return {
-      file: base64,
-      filename: filename,
-    };
-  } catch (err) {
-    console.log(`✖ Failed ticket attachment: ${filename}`);
-    return null;
-  }
-}
-
-async function processNoteAttachment(
-  ticketId: number,
-  url: string,
-  filename: string
-) {
-  const folder = path.join("notes", String(ticketId));
+  const folder = path.join(folderName, String(ticketId));
   ensureDir(folder);
 
   const filePath = path.join(folder, filename);
@@ -236,220 +349,85 @@ function appendMappingToCsv(
 
 async function getContacId(userId: number) {
   try {
-    // const mappedResponder = getMappedResponder(userId);
-    // if (mappedResponder) {
-    //   return mappedResponder;
-    // }
-    // const mappedRequester = getMappedRequester(userId);
-    // if (mappedRequester) {
-    //   return mappedRequester;
-    // }
-    const sourceRequester = (await sourceAPI.get(`/contacts/${userId}`)).data;
-    let searchResponse;
-    let searchUrl = "/contacts";
-    if (sourceRequester.email) {
-      searchUrl = `/contacts?email=${encodeURIComponent(
-        sourceRequester.email
-      )}`;
-    } else if (sourceRequester.phone) {
-      searchUrl = `/contacts?phone=${encodeURIComponent(
-        sourceRequester.phone
-      )}`;
-    } else {
-      searchUrl = `/contacts?unique_external_id=${sourceRequester.unique_external_id}`;
-    }
-    searchResponse = await destAPI.get(searchUrl);
-    if (searchResponse.data.length > 0) {
-      return searchResponse.data[0].id;
-    } else {
-      const createPayload = {
-        ...sourceRequester,
-      };
-
-      let filteredObject: Record<string, any> = {};
-
-      for (const key in createPayload) {
-        if (createPayload.hasOwnProperty(key)) {
-          const value = createPayload[key];
-          if (
-            value !== null &&
-            value !== undefined &&
-            value !== "" &&
-            !Array.isArray(value)
-          ) {
-            filteredObject[key] = value;
-          }
-        }
-      }
-
-      delete filteredObject.id;
-      delete filteredObject.created_at;
-      delete filteredObject.updated_at;
-      delete filteredObject.custom_fields;
-      delete filteredObject.preferred_source;
-
-      const createResponse = await destAPI.post("/contacts", filteredObject);
-      const newContactId = createResponse.data.id;
-      // appendMappingToCsv(
-      //   "responder_mapping.csv",
-      //   userId,
-      //   newContactId,
-      //   responderMapping
-      // );
-      return newContactId;
-    }
+    return (
+      (await getMappedRequester(userId)) || (await getMappedResponder(userId))
+    );
   } catch (error) {
-    try {
-      const sourceResponder = (await sourceAPI.get(`/agents/${userId}`)).data;
-      const destResponder = await axios.get(
-        `${process.env.destinationDomain2}/agents?email=${sourceResponder.contact.email}`,
-        {
-          headers: {
-            Authorization: `Basic ${destToken}`,
-          },
-        }
-      );
-
-      if (destResponder.data.length === 0) {
-        return process.env.fixedResponderId;
-      }
-      return destResponder.data[0].id;
-    } catch (error) {
-      console.log(error);
-      console.log("⚠User no found source moving to fall back data");
-      return process.env.fixedContactId;
-    }
+    console.log("⚠User no found source moving to fall back data");
+    return process.env.fixedResponderId;
   }
 }
 
 async function runMigration() {
   console.log("✔ Starting ticket migration...");
+  const limit = pLimit(100);
+  const noteLimit = pLimit(50);
   const folderPath = path.join(__dirname, "tickets");
   const jsonFiles = fs
     .readdirSync(folderPath)
     .filter((file) => file.endsWith(".json"));
 
+  let totalTickets = 0;
+  let success = 0,
+    failure = 0;
   for (const file of jsonFiles) {
-    console.log(file);
+    console.log(
+      `================================ Migration of ${file} ============================================`
+    );
     const fullPath = path.join(folderPath, file);
     const raw = fs.readFileSync(fullPath, "utf8");
 
     const tickets: any[] = JSON.parse(raw);
-    const successList = loadJsonArray("results/success.json");
-    const failedList = loadJsonArray("results/failed.json");
-
-    for (const wrapper of tickets.slice(0, 1)) {
-      const ticket = wrapper.helpdesk_ticket;
-      const help = ticket;
-      const oldId = ticket.display_id;
-      if (successList.some((t) => t.oldId === oldId)) {
-        console.log(`⏩ Skipped (already migrated): ${oldId}`);
-        continue;
-      }
-
-      if (failedList.some((t) => t.display_id === oldId)) {
-        console.log(`⏩ Skipped (previous failure): ${oldId}`);
-        continue;
-      }
-
-      try {
-        const mappedGroup = getMappedGroup(help.group_id);
-        const mappedRequester = getMappedRequester(help.requester_id);
-        const mappedResponder = getMappedResponder(help.responder_id);
-
-        const cf = help.custom_field;
-        const custom_fields = {
-          cf_reference_number: cf?.cf_internal_lemax_ref_580265 ?? null,
-          cf_category: cf?.cf_catergory_580265 ?? null,
-          cf_subcategory: cf?.cf_subcatergory_580265 ?? null,
-          cf_topic: cf?.cf_detail_580265 ?? null,
-          cf_tour_code: cf?.cf_tour_code_580265 ?? null,
-          cf_tour_name: cf?.cf_tour_name_580265 ?? null,
-          cf_contact_form: cf?.cf_contact_form_580265 ?? null,
-          cf_old_ticket_id: help.display_id ?? null,
-        };
-
-        const liveTicket = await fetchLiveTicket(help.display_id);
-        const attachmentPayload: any[] = [];
-
-        if (liveTicket?.attachments?.length > 0) {
-          for (const att of liveTicket.attachments) {
-            const processed = await processTicketAttachment(
-              help.display_id,
-              att.attachment_url,
-              att.name
-            );
-
-            if (processed) {
-              attachmentPayload.push({
-                name: processed.filename,
-                content: processed.file,
-                content_type: att.content_type,
-              });
-            }
-          }
-        }
-        const tags = ["Full Migration", ...help.tags];
-
-        const groupId = toPositiveInt(mappedGroup);
-        const requesterId = toPositiveInt(mappedRequester);
-        const responderId = toPositiveInt(mappedResponder);
-
-        const form = new FormData();
-
-        form.append("subject", help.subject || "");
-        form.append("description", help.description_html || "");
-        form.append("source", String(2));
-
-        if (groupId !== null) form.append("group_id", String(groupId));
-        if (requesterId !== null)
-          form.append("requester_id", String(requesterId));
-        if (responderId !== null)
-          form.append("responder_id", String(responderId));
-
-        const isValidDate = (date: any) => !!date && !isNaN(Date.parse(date));
-
-        if (isValidDate(help.created_at))
-          form.append("created_at", help.created_at);
-        if (isValidDate(help.updated_at))
-          form.append("updated_at", help.updated_at);
-        if (isValidDate(help.closed_at))
-          form.append("closed_at", help.closed_at);
-
-        for (const attachment of attachmentPayload) {
-          if (!attachment?.content || !attachment?.name) continue;
-
-          const buffer = Buffer.from(attachment.content, "base64");
-
-          form.append("attachments[]", buffer, {
-            filename: attachment.name,
-            contentType: attachment.content_type || "application/octet-stream",
-          });
+    totalTickets = totalTickets + tickets.length;
+    const successList = loadChunkedJson("success", "success");
+    const failedList = loadChunkedJson("failed", "failed");
+    const failedNotesList = loadChunkedJson("failedNotes", "failedNotes");
+    const notesList = loadChunkedJson("notes", "notes");
+    const ticketsPromise = tickets.map((wrapper) =>
+      limit(async () => {
+        const ticket = wrapper.helpdesk_ticket;
+        const help = ticket;
+        const oldId = ticket.display_id;
+        if (successList.some((t) => t.oldId === oldId)) {
+          console.log(`⏩ Skipped (already migrated): ${oldId}`);
+          return;
         }
 
-        for (const cfKey of Object.keys(custom_fields)) {
-          form.append(`custom_fields[${cfKey}]`, custom_fields[cfKey]);
+        if (failedList.some((t) => t.display_id === oldId)) {
+          console.log(`⏩ Skipped (previous failure): ${oldId}`);
+          return;
         }
 
-        for (const tag of tags) {
-          form.append("tags[]", tag);
-        }
+        try {
+          const mappedGroup = getMappedGroup(help.group_id);
+          const mappedRequester = await getMappedRequester(help.requester_id);
+          const mappedResponder = await getMappedResponder(help.responder_id);
+          const cf = help.custom_field;
+          const custom_fields = {
+            cf_reference_number: cf?.cf_internal_lemax_ref_580265 ?? null,
+            cf_category: cf?.cf_catergory_580265 ?? null,
+            cf_subcategory: cf?.cf_subcatergory_580265 ?? null,
+            cf_topic: cf?.cf_detail_580265 ?? null,
+            cf_tour_code: cf?.cf_tour_code_580265 ?? null,
+            cf_tour_name: cf?.cf_tour_name_580265 ?? null,
+            cf_contact_form: cf?.cf_contact_form_580265 ?? null,
+            cf_old_ticket_id: help.display_id ?? null,
+          };
 
-        const response = await safePost("/tickets", form);
-        const liveNotes = liveTicket?.conversations || [];
-        for (const note of liveNotes) {
-          const noteAttachments: any[] = [];
+          const liveTicket = await fetchLiveTicket(help.display_id);
+          const attachmentPayload: any[] = [];
 
-          if (note.attachments?.length > 0) {
-            for (const att of note.attachments) {
-              const processed = await processNoteAttachment(
+          if (liveTicket?.attachments?.length > 0) {
+            for (const att of liveTicket.attachments) {
+              const processed = await processAttachment(
                 help.display_id,
                 att.attachment_url,
-                att.name
+                att.name,
+                "attachments"
               );
 
               if (processed) {
-                noteAttachments.push({
+                attachmentPayload.push({
                   name: processed.filename,
                   content: processed.file,
                   content_type: att.content_type,
@@ -457,40 +435,140 @@ async function runMigration() {
               }
             }
           }
+          const tags = ["Full Migration", ...help.tags];
 
-          const notesForm = new FormData();
+          const groupId = toPositiveInt(mappedGroup);
+          const requesterId = toPositiveInt(mappedRequester);
+          const responderId = toPositiveInt(mappedResponder);
 
-          const responder = await getContacId(note.user_id);
-          notesForm.append("body", note.body || "");
-          notesForm.append("private", "true");
-          notesForm.append("user_id", String(responder));
-          notesForm.append("created_at", note.created_at);
-          notesForm.append("updated_at", note.updated_at);
+          const form = new FormData();
+          form.append("subject", help.subject || "");
+          form.append("description", help.description_html || "");
+          form.append("source", String(2));
+          form.append("status", String(help.status));
 
-          if (noteAttachments.length > 0) {
-            for (const att of noteAttachments) {
-              if (!att || (!att.file && !att.content)) continue;
+          if (groupId !== null) form.append("group_id", String(groupId));
+          if (requesterId !== null)
+            form.append("requester_id", String(requesterId));
+          if (responderId !== null)
+            form.append("responder_id", String(responderId));
 
-              const base64 = att.file ?? att.content;
-              if (!base64 || !att.name) continue;
+          const isValidDate = (date: any) => !!date && !isNaN(Date.parse(date));
 
-              const fileBuffer = Buffer.from(base64, "base64");
+          if (isValidDate(help.created_at))
+            form.append("created_at", help.created_at);
+          if (isValidDate(help.updated_at))
+            form.append("updated_at", help.updated_at);
+          if (isValidDate(help.closed_at))
+            form.append("closed_at", help.closed_at);
 
-              notesForm.append("attachments[]", fileBuffer, att.name);
+          for (const attachment of attachmentPayload) {
+            if (!attachment?.content || !attachment?.name) continue;
+
+            const buffer = Buffer.from(attachment.content, "base64");
+
+            form.append("attachments[]", buffer, {
+              filename: attachment.name,
+              contentType:
+                attachment.content_type || "application/octet-stream",
+            });
+          }
+
+          for (const cfKey of Object.keys(custom_fields)) {
+            form.append(`custom_fields[${cfKey}]`, custom_fields[cfKey]);
+          }
+
+          for (const tag of tags) {
+            form.append("tags[]", tag);
+          }
+
+          const response = await safePost("/tickets", form);
+          const notePayload = {
+            notes: liveTicket?.conversations || [],
+            oldId: help.display_id,
+            newId: response.data.id,
+          };
+          notesList.push(notePayload);
+          saveJsonArray("notes", "notes", notesList);
+
+          const liveNotes = liveTicket?.conversations || [];
+          const failedNotes: any[] = [];
+          for (const note of liveNotes) {
+            try {
+              const noteAttachments: any[] = [];
+              if (note.attachments?.length > 0) {
+                for (const att of note.attachments) {
+                  const processed = await processAttachment(
+                    help.display_id,
+                    att.attachment_url,
+                    att.name,
+                    "notes"
+                  );
+
+                  if (processed) {
+                    noteAttachments.push({
+                      name: processed.filename,
+                      content: processed.file,
+                      content_type: att.content_type,
+                    });
+                  }
+                }
+              }
+              const notesForm = new FormData();
+
+              const responder = await getContacId(note.user_id);
+
+              notesForm.append("body", note.body || "");
+              notesForm.append("private", "true");
+              notesForm.append("user_id", String(responder));
+              notesForm.append("created_at", note.created_at);
+              notesForm.append("updated_at", note.updated_at);
+
+              if (noteAttachments.length > 0) {
+                for (const att of noteAttachments) {
+                  if (!att || (!att.file && !att.content)) continue;
+
+                  const base64 = att.file ?? att.content;
+                  if (!base64 || !att.name) continue;
+
+                  const fileBuffer = Buffer.from(base64, "base64");
+                  notesForm.append("attachments[]", fileBuffer, att.name);
+                }
+              }
+              await safePost(`/tickets/${response.data.id}/notes`, notesForm);
+            } catch (err) {
+              failedNotes.push({
+                note: note,
+                error: err?.response?.data || err,
+              });
             }
           }
-          await safePost(`/tickets/${response.data.id}/notes`, notesForm);
+          if (failedNotes.length > 0) {
+            failedNotesList.push({
+              oldTicketId: oldId,
+              newTicketId: response.data.id,
+              failed: failedNotes,
+            });
+            saveJsonArray("failedNotes", "failedNotes", failedNotesList);
+          }
+
+          console.log(`✔ Migrated Ticket ${help.id} → New:${response.data.id}`);
+          successList.push({ oldId: help.display_id, newId: response.data.id });
+          if (success < successList.length) success = successList.length;
+          saveJsonArray("success", "success", successList);
+        } catch (error) {
+          console.log(error?.response?.data || error);
+          console.log(`✖ Failed Ticket ${ticket.id}`);
+          help["error"] = error;
+          failedList.push(help);
+          if (failure < failedList.length) failure = failedList.length;
+
+          saveJsonArray("failed", "failed", failedList);
         }
-        console.log(`✔ Migrated Ticket ${help.id} → New:`);
-        successList.push({ oldId: help.display_id, newId: response.data.id });
-        saveJsonArray("results/success.json", successList);
-      } catch (error) {
-        console.log(error || error);
-        console.log(`✖ Failed Ticket ${ticket.id}`);
-        failedList.push(error);
-        saveJsonArray("results/failed.json", failedList);
-      }
-    }
+      })
+    );
+
+    await Promise.all(ticketsPromise);
 
     // Delete the folders of attachments and notes after migration
     const deleteFolderRecursive = (folderPath: string) => {
@@ -512,7 +590,12 @@ async function runMigration() {
 
     deleteFolderRecursive(attachmentsPath);
     deleteFolderRecursive(notesPath);
-    console.log("✔ Migration completed. Failed list saved to failed.json");
+    console.log(
+      `✔ Migration completed for ${file}. Failed list saved to failed.json`
+    );
   }
+  console.log(
+    `Analysis\nTotal:${totalTickets}\nSucess:${success}\nFailure:${failure}`
+  );
 }
 runMigration();
