@@ -7,6 +7,27 @@
     "p-limit": "^7.2.0"
   },
   "devDependencies": {
-    "@types/node": "^24.10.1"
-  }
+    "@types/node": "^24.10.1",
+    "ts-node": "^10.9.2",
+    "typescript": "^5.9.3"
+  },
+  "name": "freshworks-ticket-migration",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/harish2111/freshdesk-ticket-migration.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "module",
+  "bugs": {
+    "url": "https://github.com/harish2111/freshdesk-ticket-migration/issues"
+  },
+  "homepage": "https://github.com/harish2111/freshdesk-ticket-migration#readme"
 }
