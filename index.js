@@ -44,6 +44,7 @@ const destChannelApi = axios.create({
 const groupMapping = loadMapping("group_mapping.csv");
 const requesterMapping = loadMapping("requester_mapping.csv");
 const responderMapping = loadMapping("responder_mapping.csv");
+const companyMapping = loadMapping("company_mapping.csv");
 const successList = loadChunkedJson("success", "success");
 const failedList = loadChunkedJson("failed", "failed");
 const failedNotesList = loadChunkedJson("failedNotes", "failedNotes");
@@ -217,6 +218,11 @@ function getMappedGroup(oldId) {
   return groupMapping[String(oldId)] ?? null;
 }
 
+function getMappedCompany(oldId) {
+  if (!oldId) return null;
+  return companyMapping[String(oldId)] ?? null;
+}
+
 async function getMappedRequester(oldId) {
   try {
     if (!oldId) return null;
@@ -260,15 +266,14 @@ async function getMappedRequester(oldId) {
         sourceRequester["email"] = "unknown@gmail.com";
       }
       // Remove fields you do NOT want
-      const removeKeys = new Set([
-        "id",
-        "created_at",
-        "updated_at",
-        "custom_fields",
-        "preferred_source",
-        "twitter_profile_status",
-        "active",
-        "avatar",
+      const includeFields = new Set([
+        "name",
+        "email",
+        "phone",
+        "mobile",
+        "time_zone",
+        "unique_external_id",
+        "job_title",
       ]);
       const filteredObject = {};
 
@@ -278,7 +283,7 @@ async function getMappedRequester(oldId) {
 
         const value = sourceRequester[key];
 
-        if (removeKeys.has(key)) continue;
+        if (!includeFields.has(key)) continue;
 
         if (
           value === null ||
@@ -288,9 +293,14 @@ async function getMappedRequester(oldId) {
         ) {
           continue;
         }
+        const company_id = getMappedCompany(sourceRequester.company_id);
+        if (sourceRequester.company_id && company_id) {
+          filteredObject["company_id"] = company_id;
+        }
 
         filteredObject[key] = value;
       }
+      filteredObject["tags"] = ["Migrated Contacts"];
 
       const createResponse = await destApi.post(`/contacts`, filteredObject);
       const newContactId = createResponse.data.id;
@@ -468,7 +478,8 @@ async function processTickets(tickets) {
             }
           }
         }
-        const tags = ["Full Migration", ...help.tags];
+        const tagName = help.tags.map((t) => t.name);
+        const tags = ["Full Migration", ...tagName];
 
         const groupId = toPositiveInt(mappedGroup);
         const requesterId = toPositiveInt(mappedRequester);
@@ -479,7 +490,7 @@ async function processTickets(tickets) {
         form.append("description", help.description_html || "");
         form.append("source", String(2));
         form.append("status", String(help.status));
-
+        form.append("priority", String(help.priority));
         if (groupId !== null) form.append("group_id", String(groupId));
         if (requesterId !== null)
           form.append("requester_id", String(requesterId));
@@ -661,3 +672,11 @@ async function runMigration() {
 }
 
 runMigration();
+//Need to process the set 2 because of network connection 2000 datas failed, need to check for priority
+//Need to process the updated contact of the set 1 also
+
+//Set 1 => 0-9
+//Set 2 => 10-26
+//Set 3 => 27-40
+//Set 4 => 41-55
+//Set 5 => 56-70
