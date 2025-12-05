@@ -47,8 +47,10 @@ const responderMapping = loadMapping("responder_mapping.csv");
 const companyMapping = loadMapping("company_mapping.csv");
 const successList = loadChunkedJson("success", "success");
 const failedList = loadChunkedJson("failed", "failed");
-const failedNotesList = loadChunkedJson("failedNotes", "failedNotes");
+// const failedNotesList = loadChunkedJson("failedNotes", "failedNotes");
 const notesList = loadChunkedJson("notes", "notes");
+const successSet = new Set(successList.map((t) => t.oldId));
+const failedSet = new Set(failedList.map((t) => t.display_id));
 
 function loadMapping(csvFile) {
   const filePath = path.join("data", csvFile);
@@ -121,83 +123,70 @@ function saveJsonArray(folder, baseName, arr) {
 function wait(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
-
-const rateLimitedQueue = [];
-let isProcessingQueue = false;
 let rateLimitedUntil = 0;
+let isProcessingQueue = false;
+const rateLimitedQueue = [];
 
 async function processRateLimitedQueue() {
   if (isProcessingQueue) return;
   isProcessingQueue = true;
 
-  try {
-    while (rateLimitedQueue.length > 0) {
+  while (rateLimitedQueue.length > 0) {
+    try {
       const now = Date.now();
       if (now < rateLimitedUntil) {
-        await wait(rateLimitedUntil - now);
+        const waitTime = rateLimitedUntil - now;
+        console.log(`⏳ Waiting ${waitTime / 1000}s due to global rate limit`);
+        await wait(waitTime);
       }
 
       const item = rateLimitedQueue.shift();
+      if (!item) continue;
 
+      let result;
       try {
-        const result = await item.fn();
+        result = await item.fn(); // axios call
         item.resolve(result);
       } catch (err) {
         const status = err?.response?.status;
 
         if (status === 429 && item.attemptsLeft > 0) {
-          const retryHeader = err.response.headers["retry-after"];
-          const retrySeconds = retryHeader ? parseInt(retryHeader, 10) : 5;
-          const totalWait = (retrySeconds + 10) * 1000;
+          const retryAfter =
+            parseInt(err?.response?.headers["retry-after"]) || 5;
+          const waitMs = (retryAfter + 5) * 1000;
 
-          rateLimitedUntil = Math.max(rateLimitedUntil, Date.now() + totalWait);
-          console.log(
-            `⚠ Rate limit (429) for ${item.url}. Queued retry in ${
-              totalWait / 1000
-            }s. Attempts left: ${item.attemptsLeft}`
-          );
+          rateLimitedUntil = Date.now() + waitMs;
 
           item.attemptsLeft -= 1;
           rateLimitedQueue.push(item);
-        } else {
-          if (item.attemptsLeft <= 0) {
-            console.error(
-              `✖ Max retries reached for endpoint: ${item.url}`,
-              err?.response?.data || err
-            );
-          }
-          item.reject(err);
+          continue;
         }
+
+        // Hard fail
+        item.reject(err);
       }
+    } catch (fatalError) {
+      // RESET QUEUE SO MIGRATION NEVER FREEZES
+      isProcessingQueue = false;
+      rateLimitedUntil = 0;
+      setTimeout(processRateLimitedQueue, 50);
+      return;
     }
-  } finally {
-    isProcessingQueue = false;
   }
+
+  isProcessingQueue = false;
 }
 
 async function safePost(url, payload, maxRetries = 5) {
   try {
     return await destChannelApi.post(url, payload);
   } catch (err) {
-    const status = err?.response?.status;
+    if (err?.response?.status !== 429) throw err;
 
-    // Not a 429 → bubble up immediately
-    if (status !== 429) {
-      throw err;
-    }
+    const retryAfter = parseInt(err.response.headers["retry-after"]) || 5;
+    const waitMs = (retryAfter + 5) * 1000;
 
-    // We are rate limited: put this payload into the global queue
-    const retryHeader = err.response.headers["retry-after"];
-    const retrySeconds = retryHeader ? parseInt(retryHeader, 10) : 5;
-    const totalWait = (retrySeconds + 10) * 1000;
-
-    rateLimitedUntil = Math.max(rateLimitedUntil, Date.now() + totalWait);
-
-    console.log(
-      `⚠ Rate limit (429) on initial attempt for ${url}. Enqueuing request, will retry in ${
-        totalWait / 1000
-      }s (maxRetries=${maxRetries}).`
-    );
+    rateLimitedUntil = Math.max(rateLimitedUntil, Date.now() + waitMs);
 
     return new Promise((resolve, reject) => {
       rateLimitedQueue.push({
@@ -208,7 +197,7 @@ async function safePost(url, payload, maxRetries = 5) {
         url,
       });
 
-      void processRateLimitedQueue();
+      processRateLimitedQueue();
     });
   }
 }
@@ -223,14 +212,14 @@ function getMappedCompany(oldId) {
   return companyMapping[String(oldId)] ?? null;
 }
 
-async function getMappedRequester(oldId) {
+async function getMappedRequester(oldId, contact) {
   try {
     if (!oldId) return null;
     const requesterId = requesterMapping[String(oldId)]?.trim();
     if (requesterId) {
       return requesterId;
     }
-    const sourceRequester = (await sourceAPI.get(`/contacts/${oldId}`)).data;
+    const sourceRequester = contact;
     let searchResponse;
     let searchUrl = "/contacts";
     if (sourceRequester.email) {
@@ -266,54 +255,56 @@ async function getMappedRequester(oldId) {
         sourceRequester["email"] = "unknown@gmail.com";
       }
       // Remove fields you do NOT want
-      const includeFields = new Set([
-        "name",
-        "email",
-        "phone",
-        "mobile",
-        "time_zone",
-        "unique_external_id",
-        "job_title",
-      ]);
-      const filteredObject = {};
-
-      for (const key in sourceRequester) {
-        if (!Object.prototype.hasOwnProperty.call(sourceRequester, key))
-          continue;
-
-        const value = sourceRequester[key];
-
-        if (!includeFields.has(key)) continue;
-
+      const filteredObject = {
+        name: sourceRequester?.name,
+        email: sourceRequester?.email,
+        phone: sourceRequester?.phone,
+        mobile: sourceRequester?.mobile,
+        time_zone: sourceRequester?.time_zone,
+        unique_external_id: sourceRequester?.unique_external_id,
+        job_title: sourceRequester?.job_title,
+      };
+      filteredObject["tags"] = ["Test Contacts"];
+      try {
+        const createResponse = await destApi.post(`/contacts`, filteredObject);
+        const newContactId = createResponse.data.id;
+        return newContactId;
+      } catch (err) {
         if (
-          value === null ||
-          value === undefined ||
-          value === "" ||
-          Array.isArray(value)
+          err.response?.data.description == "Validation failed" &&
+          sourceRequester.email
         ) {
-          continue;
-        }
-        const company_id = getMappedCompany(sourceRequester.company_id);
-        if (sourceRequester.company_id && company_id) {
-          filteredObject["company_id"] = company_id;
-        }
-
-        filteredObject[key] = value;
+          if (sourceRequester.email) {
+            searchUrl = `/contacts?email=${encodeURIComponent(
+              sourceRequester.email
+            )}`;
+          } else if (sourceRequester.phone) {
+            searchUrl = `/contacts?phone=${encodeURIComponent(
+              sourceRequester.phone
+            )}`;
+          } else if (sourceRequester.mobile) {
+            searchUrl = `/contacts?mobile=${encodeURIComponent(
+              sourceRequester.mobile
+            )}`;
+          } else {
+            searchUrl = `/contacts?unique_external_id=${sourceRequester.facebook_id}`;
+          }
+          searchResponse = await destApi.get(searchUrl);
+          if (searchResponse.data.length > 0) {
+            return searchResponse.data[0].id;
+          }
+          return null;
+        } else throw err;
       }
-      filteredObject["tags"] = ["Migrated Contacts"];
-
-      const createResponse = await destApi.post(`/contacts`, filteredObject);
-      const newContactId = createResponse.data.id;
       // appendMappingToCsv(
       //   "responder_mapping.csv",
       //   userId,
       //   newContactId,
       //   requesterMapping
       // );
-      return newContactId;
     }
   } catch (error) {
-    console.log(error.response?.data || error.resonse || error);
+    console.log(error?.response?.data || error);
     return null;
   }
 }
@@ -331,12 +322,11 @@ async function getMappedResponder(oldId) {
     );
 
     if (destResponder.data.length === 0) {
-      return process.env.fixedResponderId;
+      return null;
     }
     return destResponder.data[0].id;
   } catch (error) {
-    console.log("No agent found falling to default data");
-    return process.env.fixedResponderId;
+    return null;
   }
 }
 
@@ -347,7 +337,6 @@ async function fetchLiveTicket(ticketId) {
     );
     return res.data;
   } catch (error) {
-    console.log(`✖ Failed to fetch fresh ticket: ${ticketId}`);
     return null;
   }
 }
@@ -376,7 +365,6 @@ async function processAttachment(ticketId, url, filename, folderName) {
       filename: filename,
     };
   } catch (err) {
-    console.log(`✖ Failed note attachment: ${filename}`);
     return null;
   }
 }
@@ -405,46 +393,52 @@ function appendMappingToCsv(csvFile, oldId, newId, inMemoryMap) {
     if (inMemoryMap) {
       inMemoryMap[oldStr] = newStr;
     }
-
-    console.log(`✔ Mapping appended: ${csvFile} → ${oldStr} -> ${newStr}`);
-  } catch (err) {
-    console.error(`✖ Failed to append mapping to ${csvFile}:`, err);
-  }
+  } catch (err) {}
 }
 
-async function getContacId(userId) {
+async function getContacId(userId, contact) {
   try {
     return (
-      (await getMappedRequester(userId)) || (await getMappedResponder(userId))
+      (await getMappedRequester(userId, contact)) ||
+      (await getMappedResponder(userId))
     );
   } catch (error) {
-    console.log("⚠User no found source moving to fall back data");
-    return process.env.fixedResponderId;
+    return null;
   }
 }
 
 async function processTickets(tickets) {
   console.log("✔ Starting ticket migration...");
   const limit = pLimit(150);
+
   const ticketsPromise = tickets.map((wrapper) =>
     limit(async () => {
       const ticket = wrapper.helpdesk_ticket;
       const help = ticket;
       const oldId = ticket.display_id;
 
-      if (successList.some((t) => t.oldId === oldId)) {
+      // Fast skip using Sets
+      if (successSet.has(oldId)) {
         console.log(`⏩ Skipped (already migrated): ${oldId}`);
         return;
       }
 
-      if (failedList.some((t) => t.display_id === oldId)) {
+      if (failedSet.has(oldId)) {
         console.log(`⏩ Skipped (previous failure): ${oldId}`);
         return;
       }
+
       try {
         const mappedGroup = getMappedGroup(help.group_id);
-        const mappedRequester = await getMappedRequester(help.requester_id);
+        const mappedRequester = await getMappedRequester(
+          help.requester_id,
+          help.requester
+        );
+        if (!mappedRequester) {
+          throw `Requester Id is mandatory ${help.id}`;
+        }
         const mappedResponder = await getMappedResponder(help.responder_id);
+
         const cf = help.custom_field;
         const custom_fields = {
           cf_reference_number: cf?.cf_internal_lemax_ref_580265 ?? null,
@@ -459,7 +453,6 @@ async function processTickets(tickets) {
 
         const liveTicket = await fetchLiveTicket(help.display_id);
         const attachmentPayload = [];
-
         if (liveTicket?.attachments?.length > 0) {
           for (const att of liveTicket.attachments) {
             const processed = await processAttachment(
@@ -478,7 +471,8 @@ async function processTickets(tickets) {
             }
           }
         }
-        const tagName = help.tags.map((t) => t.name);
+
+        const tagName = (help.tags || []).map((t) => t.name ?? t);
         const tags = ["Full Migration", ...tagName];
 
         const groupId = toPositiveInt(mappedGroup);
@@ -491,6 +485,7 @@ async function processTickets(tickets) {
         form.append("source", String(2));
         form.append("status", String(help.status));
         form.append("priority", String(help.priority));
+
         if (groupId !== null) form.append("group_id", String(groupId));
         if (requesterId !== null)
           form.append("requester_id", String(requesterId));
@@ -498,21 +493,19 @@ async function processTickets(tickets) {
           form.append("responder_id", String(responderId));
 
         const isValidDate = (date) => !!date && !isNaN(Date.parse(date));
-
         if (isValidDate(help.created_at))
           form.append("created_at", help.created_at);
         if (isValidDate(help.updated_at))
           form.append("updated_at", help.updated_at);
-        if (isValidDate(help.ticket_states.closed_at))
+        if (isValidDate(help.ticket_states?.closed_at))
           form.append("closed_at", help.ticket_states.closed_at);
-        if (isValidDate(help.ticket_states.resolved_at))
-          form.append("closed_at", help.ticket_states.resolved_at);
+        if (isValidDate(help.ticket_states?.resolved_at))
+          form.append("resolved_at", help.ticket_states.resolved_at);
 
         for (const attachment of attachmentPayload) {
           if (!attachment?.content || !attachment?.name) continue;
 
           const buffer = Buffer.from(attachment.content, "base64");
-
           form.append("attachments[]", buffer, {
             filename: attachment.name,
             contentType: attachment.content_type || "application/octet-stream",
@@ -526,8 +519,10 @@ async function processTickets(tickets) {
         for (const tag of tags) {
           form.append("tags[]", tag);
         }
-
         const response = await safePost("/tickets", form);
+        successList.push({ oldId: oldId, newId: response.data.id });
+        saveJsonArray("success", "success", successList);
+        // Store notes payload in memory (NOT writing files here)
         const notePayload = {
           notes: liveTicket?.conversations || [],
           oldId: help.display_id,
@@ -536,83 +531,77 @@ async function processTickets(tickets) {
         notesList.push(notePayload);
         saveJsonArray("notes", "notes", notesList);
 
-        const liveNotes = liveTicket?.conversations || [];
-        const failedNotes = [];
-        for (const note of liveNotes) {
-          try {
-            const noteAttachments = [];
-            if (note.attachments?.length > 0) {
-              for (const att of note.attachments) {
-                const processed = await processAttachment(
-                  help.display_id,
-                  att.attachment_url,
-                  att.name,
-                  "notes"
-                );
+        // const liveNotes = liveTicket?.conversations || [];
+        // const failedNotes = [];
 
-                if (processed) {
-                  noteAttachments.push({
-                    name: processed.filename,
-                    content: processed.file,
-                    content_type: att.content_type,
-                  });
-                }
-              }
-            }
-            const notesForm = new FormData();
+        // for (const note of liveNotes) {
+        //   try {
+        //     const noteAttachments = [];
 
-            const responder = await getContacId(note.user_id);
+        //     if (note.attachments?.length > 0) {
+        //       for (const att of note.attachments) {
+        //         const processed = await processAttachment(
+        //           help.display_id,
+        //           att.attachment_url,
+        //           att.name,
+        //           "notes"
+        //         );
 
-            notesForm.append("body", note.body || "");
-            notesForm.append("private", "true");
-            notesForm.append("user_id", String(responder));
-            notesForm.append("created_at", note.created_at);
-            notesForm.append("updated_at", note.updated_at);
+        //         if (processed) {
+        //           noteAttachments.push({
+        //             name: processed.filename,
+        //             content: processed.file,
+        //             content_type: att.content_type,
+        //           });
+        //         }
+        //       }
+        //     }
+        //     const notesForm = new FormData();
+        //     const responder = await getContacId(note.user_id, help.requester);
+        //     notesForm.append("body", note.body || "");
+        //     notesForm.append("private", "true");
+        //     notesForm.append("user_id", String(responder));
+        //     notesForm.append("created_at", note.created_at);
+        //     notesForm.append("updated_at", note.updated_at);
+        //     if (noteAttachments.length > 0) {
+        //       for (const att of noteAttachments) {
+        //         if (!att || (!att.file && !att.content)) continue;
 
-            if (noteAttachments.length > 0) {
-              for (const att of noteAttachments) {
-                if (!att || (!att.file && !att.content)) continue;
-
-                const base64 = att.file ?? att.content;
-                if (!base64 || !att.name) continue;
-
-                const fileBuffer = Buffer.from(base64, "base64");
-                notesForm.append("attachments[]", fileBuffer, att.name);
-              }
-            }
-            await safePost(`/tickets/${response.data.id}/notes`, notesForm);
-          } catch (err) {
-            failedNotes.push({
-              note: note,
-              error: err?.response?.data || err,
-            });
-          }
-        }
-        if (failedNotes.length > 0) {
-          failedNotesList.push({
-            oldTicketId: oldId,
-            newTicketId: response.data.id,
-            failed: failedNotes,
-          });
-          saveJsonArray("failedNotes", "failedNotes", failedNotesList);
-        }
-
+        //         const base64 = att.file ?? att.content;
+        //         if (!base64 || !att.name) continue;
+        //         const fileBuffer = Buffer.from(base64, "base64");
+        //         notesForm.append("attachments[]", fileBuffer, att.name);
+        //       }
+        //     }
+        //     await safePost(`/tickets/${response.data.id}/notes`, notesForm);
+        //   } catch (err) {
+        //     failedNotes.push({
+        //       note,
+        //       error: err?.response?.data || err,
+        //     });
+        //   }
+        // }
         console.log(`✔ Migrated Ticket ${help.id} → New:${response.data.id}`);
-        successList.push({ oldId: help.display_id, newId: response.data.id });
-
-        saveJsonArray("success", "success", successList);
+        // if (failedNotes.length > 0) {
+        //   failedNotesList.push({
+        //     oldTicketId: oldId,
+        //     newTicketId: response.data.id,
+        //     failed: failedNotes,
+        //   });
+        //   saveJsonArray("failedNotes", "failedNotes", failedNotesList);
+        // }
       } catch (error) {
-        console.log(error?.response?.data || error);
+        const cause = error?.response?.data || error.reposnse || error;
+        console.log(cause);
         console.log(`✖ Failed Ticket ${ticket.id}`);
         help["error"] = error;
         failedList.push(help);
-
         saveJsonArray("failed", "failed", failedList);
       }
     })
   );
 
-  await Promise.all(ticketsPromise);
+  return Promise.all(ticketsPromise);
 }
 
 async function processFile(file) {
@@ -622,13 +611,15 @@ async function processFile(file) {
 
   await processTickets(tickets);
 }
+
 const folderPath = path.join(__dirname, "tickets");
 const jsonFiles = fs
   .readdirSync(folderPath)
   .filter((file) => file.endsWith(".json"));
 
 async function runMigration() {
-  const BATCH_SIZE = 5;
+  const BATCH_SIZE = 4;
+
   for (let i = 0; i < jsonFiles.length; i += BATCH_SIZE) {
     const batch = jsonFiles.slice(i, i + BATCH_SIZE);
 
@@ -639,17 +630,18 @@ async function runMigration() {
     console.log(`\n✔ Finished batch:`, batch, "\n");
   }
 
-  console.log("🎉 ALL FILES MIGRATED SUCCESSFULLY");
+  console.log("🎉 ALL FILES MIGRATED");
+
   const success = loadChunkedJson("success", "success");
   const failed = loadChunkedJson("failed", "failed");
 
   console.log(
-    `Total Processed:${success.length + failed.length} \n Sucess:${
+    `Total Processed:${success.length + failed.length} \n Success:${
       success.length
     }\n Failed:${failed.length}`
   );
 
-  // Delete the folders of attachments and notes after migration
+  // Cleanup folders
   const deleteFolderRecursive = (folderPath) => {
     if (fs.existsSync(folderPath)) {
       fs.readdirSync(folderPath).forEach((file) => {
@@ -683,3 +675,16 @@ runMigration();
 //Set 6 => 71 - 85
 //Set 7 => 86-100
 //Set 8 => 101-115
+//Set 9 => 116-130
+//Set 10 => 131-145
+//Set 11 => 146-160
+//Set 12 => 161-162
+//Set 13 => 163-175 //Duplicates needed to check
+//Set 14 => 176-190 => Success not added but created successfully
+//Set 15 => 191-205
+//Set 16 => 206-227
+//Set 17 => 228-277
+//Set 18 => 278-378
+
+//Possible Duplicate 27009511189
+//Note need to add for 75603
